@@ -617,23 +617,307 @@ impl fmt::Display for KeyCombo {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SystemCommand {
+    MicMute,
+    LockScreen,
+    DisplayOff,
+}
+
+impl SystemCommand {
+    pub const ALL: &'static [SystemCommand] = &[Self::MicMute, Self::LockScreen, Self::DisplayOff];
+
+    pub const fn label(&self) -> &'static str {
+        match self {
+            Self::MicMute => "Toggle Microphone Mute",
+            Self::LockScreen => "Lock Screen",
+            Self::DisplayOff => "Turn Display Off",
+        }
+    }
+}
+
+impl fmt::Display for SystemCommand {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.label())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum MacroStep {
+    KeyCombo { combo: KeyCombo },
+    TypeText { text: String },
+    DelayMs { ms: u32 },
+}
+
+impl Default for MacroStep {
+    fn default() -> Self {
+        Self::KeyCombo {
+            combo: KeyCombo::bare(LogicalKey::Space),
+        }
+    }
+}
+
+impl MacroStep {
+    pub const fn kind_label(&self) -> &'static str {
+        match self {
+            Self::KeyCombo { .. } => "Key Combo",
+            Self::TypeText { .. } => "Type Text",
+            Self::DelayMs { .. } => "Delay (ms)",
+        }
+    }
+}
+
+impl fmt::Display for MacroStep {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::KeyCombo { combo } => write!(f, "Key: {}", combo),
+            Self::TypeText { text } => {
+                let preview = if text.chars().count() > 20 {
+                    let s: String = text.chars().take(17).collect();
+                    format!("{}...", s)
+                } else {
+                    text.clone()
+                };
+                write!(f, "Type: \"{}\"", preview)
+            }
+            Self::DelayMs { ms } => write!(f, "Wait {} ms", ms),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Action {
+    KeyCombo {
+        combo: KeyCombo,
+    },
+    TypeText {
+        text: String,
+    },
+    LaunchApp {
+        command: String,
+        #[serde(default)]
+        args: Vec<String>,
+    },
+    OpenUrl {
+        url: String,
+    },
+    Macro {
+        steps: Vec<MacroStep>,
+    },
+    System {
+        command: SystemCommand,
+    },
+}
+
+impl Default for Action {
+    fn default() -> Self {
+        Self::KeyCombo {
+            combo: KeyCombo::bare(LogicalKey::MediaPlayPause),
+        }
+    }
+}
+
+impl Action {
+    pub const fn kind_label(&self) -> &'static str {
+        match self {
+            Self::KeyCombo { .. } => "Key Combo",
+            Self::TypeText { .. } => "Type Text",
+            Self::LaunchApp { .. } => "Launch App",
+            Self::OpenUrl { .. } => "Open URL",
+            Self::Macro { .. } => "Macro",
+            Self::System { .. } => "System",
+        }
+    }
+
+    pub fn short_label(&self) -> String {
+        match self {
+            Self::KeyCombo { combo } => combo.to_string(),
+            Self::TypeText { text } => {
+                let single = text.replace('\n', "↵");
+                if single.chars().count() > 24 {
+                    let s: String = single.chars().take(21).collect();
+                    format!("Type \"{}...\"", s)
+                } else {
+                    format!("Type \"{}\"", single)
+                }
+            }
+            Self::LaunchApp { command, args } => {
+                let base = std::path::Path::new(command)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(command);
+                if args.is_empty() {
+                    format!("Run {}", base)
+                } else {
+                    format!("Run {} ...", base)
+                }
+            }
+            Self::OpenUrl { url } => {
+                let trimmed = url
+                    .strip_prefix("https://")
+                    .or_else(|| url.strip_prefix("http://"))
+                    .unwrap_or(url);
+                if trimmed.chars().count() > 26 {
+                    let s: String = trimmed.chars().take(23).collect();
+                    format!("Open {}...", s)
+                } else {
+                    format!("Open {}", trimmed)
+                }
+            }
+            Self::Macro { steps } => format!("Macro ({} step(s))", steps.len()),
+            Self::System { command } => command.to_string(),
+        }
+    }
+
+    pub fn as_key_combo(&self) -> Option<KeyCombo> {
+        match self {
+            Self::KeyCombo { combo } => Some(*combo),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for Action {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.short_label())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KeybindRule {
     pub id: Uuid,
     pub name: String,
     pub enabled: bool,
     pub trigger: KeyCombo,
-    pub target: KeyCombo,
+    #[serde(default)]
+    pub action: Action,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<KeyCombo>,
 }
 
 impl KeybindRule {
     pub fn new(name: impl Into<String>, trigger: KeyCombo, target: KeyCombo) -> Self {
+        Self::new_action(name, trigger, Action::KeyCombo { combo: target })
+    }
+
+    pub fn new_action(name: impl Into<String>, trigger: KeyCombo, action: Action) -> Self {
         Self {
             id: Uuid::new_v4(),
             name: name.into(),
             enabled: true,
             trigger,
-            target,
+            action,
+            target: None,
         }
     }
+
+    /// Migrates a legacy v1 rule (`target: Some(combo)`) into `action`.
+    pub fn migrate(&mut self) {
+        if let Some(legacy_target) = self.target.take() {
+            self.action = Action::KeyCombo {
+                combo: legacy_target,
+            };
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LayerBinding {
+    pub id: Uuid,
+    pub name: String,
+    pub enabled: bool,
+    pub key: LogicalKey,
+    #[serde(default)]
+    pub action: Action,
+}
+
+impl LayerBinding {
+    pub fn new(name: impl Into<String>, key: LogicalKey, action: Action) -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            name: name.into(),
+            enabled: true,
+            key,
+            action,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HoldLayer {
+    pub id: Uuid,
+    pub name: String,
+    pub enabled: bool,
+    pub hold_key: LogicalKey,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tap_action: Option<Action>,
+    #[serde(default)]
+    pub bindings: Vec<LayerBinding>,
+}
+
+impl HoldLayer {
+    pub fn new(
+        name: impl Into<String>,
+        hold_key: LogicalKey,
+        tap_action: Option<Action>,
+        bindings: Vec<LayerBinding>,
+    ) -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            name: name.into(),
+            enabled: true,
+            hold_key,
+            tap_action,
+            bindings,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Profile {
+    pub id: Uuid,
+    pub name: String,
+    pub enabled: bool,
+    #[serde(default)]
+    pub app_match: Vec<String>,
+    #[serde(default)]
+    pub rules: Vec<KeybindRule>,
+}
+
+impl Profile {
+    pub fn new(name: impl Into<String>, app_match: Vec<String>, rules: Vec<KeybindRule>) -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            name: name.into(),
+            enabled: true,
+            app_match,
+            rules,
+        }
+    }
+
+    pub fn is_global(&self) -> bool {
+        self.app_match.iter().all(|s| s.trim().is_empty())
+    }
+
+    pub fn matches_app(&self, exe_name: &str) -> bool {
+        if self.is_global() {
+            return false;
+        }
+        let target = normalize_exe_name(exe_name);
+        if target.is_empty() {
+            return false;
+        }
+        self.app_match.iter().any(|pattern| {
+            let pat = normalize_exe_name(pattern);
+            !pat.is_empty() && pat == target
+        })
+    }
+}
+
+fn normalize_exe_name(name: &str) -> String {
+    let trimmed = name.trim().to_ascii_lowercase();
+    trimmed.strip_suffix(".exe").unwrap_or(&trimmed).to_string()
 }

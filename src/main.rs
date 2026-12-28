@@ -8,6 +8,8 @@ pub mod gui;
 pub mod ipc;
 pub mod logger;
 pub mod model;
+pub mod osd;
+pub mod startup;
 pub mod tray;
 
 use anyhow::Result;
@@ -25,9 +27,9 @@ fn run_gui_window(
     start_minimized: bool,
 ) -> Result<()> {
     let mut viewport = eframe::egui::ViewportBuilder::default()
-        .with_inner_size([920.0, 660.0])
-        .with_min_inner_size([740.0, 440.0])
-        .with_title("Hotkeys — Keybind & Media Shortcut Manager");
+        .with_inner_size([1020.0, 720.0])
+        .with_min_inner_size([800.0, 500.0])
+        .with_title("Hotkeys — Keybinds, Layers & Profiles");
 
     if start_minimized {
         viewport = viewport.with_visible(false);

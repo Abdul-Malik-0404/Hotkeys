@@ -8,9 +8,10 @@ use uuid::Uuid;
 
 use crate::backend::{
     keymap::{to_macos_key, MacOsKeyTarget},
-    PlatformBackend,
+    FiredEvent, PlatformBackend,
 };
-use crate::model::{KeyCombo, KeybindRule, LogicalKey, Modifiers};
+use crate::config::AppConfig;
+use crate::model::{Action, KeyCombo, LogicalKey, MacroStep, Modifiers, SystemCommand};
 
 type OSStatus = i32;
 type EventRef = *mut c_void;
@@ -133,8 +134,9 @@ extern "C" fn carbon_hotkey_handler(
 pub struct MacOsBackend {
     handler_installed: bool,
     hotkey_refs: Vec<EventHotKeyRef>,
-    registered_ids: HashMap<u32, (Uuid, KeyCombo, Modifiers)>,
+    registered_ids: HashMap<u32, (Uuid, String, KeyCombo, Action)>,
     global_enabled: bool,
+    active_profile: String,
 }
 
 unsafe impl Send for MacOsBackend {}
@@ -152,6 +154,7 @@ impl MacOsBackend {
             hotkey_refs: Vec::new(),
             registered_ids: HashMap::new(),
             global_enabled: true,
+            active_profile: String::from("Global"),
         };
         backend.ensure_handler();
         backend
@@ -237,8 +240,56 @@ impl MacOsBackend {
             LogicalKey::VolumeMute => {
                 "set volume output muted (not (output muted of (get volume settings)))"
             }
+            LogicalKey::MediaPlayPause => {
+                "if application \"Spotify\" is running then\n  tell application \"Spotify\" to playpause\nelse if application \"Music\" is running then\n  tell application \"Music\" to playpause\nend if"
+            }
+            LogicalKey::MediaNextTrack => {
+                "if application \"Spotify\" is running then\n  tell application \"Spotify\" to next track\nelse if application \"Music\" is running then\n  tell application \"Music\" to next track\nend if"
+            }
+            LogicalKey::MediaPrevTrack => {
+                "if application \"Spotify\" is running then\n  tell application \"Spotify\" to previous track\nelse if application \"Music\" is running then\n  tell application \"Music\" to previous track\nend if"
+            }
             _ => return Ok(()),
         };
+        let _ = std::process::Command::new("osascript")
+            .arg("-e")
+            .arg(script)
+            .status();
+        Ok(())
+    }
+
+    fn send_combo_macos(combo: &KeyCombo) -> Result<()> {
+        match to_macos_key(combo.key) {
+            MacOsKeyTarget::VirtualKey(vk) => {
+                let flags = Self::cg_event_flags(combo.modifiers);
+                unsafe {
+                    let down = CGEventCreateKeyboardEvent(null_mut(), vk, true);
+                    if !down.is_null() {
+                        CGEventSetFlags(down, flags);
+                        CGEventPost(K_CG_HID_EVENT_TAP, down);
+                        CFRelease(down.cast::<c_void>());
+                    }
+                    let up = CGEventCreateKeyboardEvent(null_mut(), vk, false);
+                    if !up.is_null() {
+                        CGEventSetFlags(up, flags);
+                        CGEventPost(K_CG_HID_EVENT_TAP, up);
+                        CFRelease(up.cast::<c_void>());
+                    }
+                }
+            }
+            MacOsKeyTarget::MediaKey(_) => {
+                Self::execute_macos_media_action(combo.key)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn type_text_macos(text: &str) -> Result<()> {
+        let escaped = text.replace('\\', "\\\\").replace('"', "\\\"");
+        let script = format!(
+            "tell application \"System Events\" to keystroke \"{}\"",
+            escaped
+        );
         let _ = std::process::Command::new("osascript")
             .arg("-e")
             .arg(script)
@@ -254,17 +305,20 @@ impl Drop for MacOsBackend {
 }
 
 impl PlatformBackend for MacOsBackend {
-    fn apply_rules(&mut self, rules: &[KeybindRule], global_enabled: bool) -> Result<Vec<String>> {
+    fn apply_config(&mut self, config: &AppConfig, effective_enabled: bool) -> Result<Vec<String>> {
         self.ensure_handler();
         self.unregister_all();
-        self.global_enabled = global_enabled;
+        self.global_enabled = effective_enabled;
         let mut warnings = Vec::new();
 
-        if !global_enabled {
+        let (profile_name, resolved_rules) = config.resolve_rules_for_app(None);
+        self.active_profile = profile_name;
+
+        if !effective_enabled {
             return Ok(warnings);
         }
 
-        for (idx, rule) in rules.iter().filter(|r| r.enabled).enumerate() {
+        for (idx, rule) in resolved_rules.iter().enumerate() {
             let MacOsKeyTarget::VirtualKey(vk) = to_macos_key(rule.trigger.key) else {
                 warnings.push(format!(
                     "macOS Carbon hotkeys require a standard virtual key as trigger (rule '{}')",
@@ -292,8 +346,15 @@ impl PlatformBackend for MacOsBackend {
 
             if status == 0 && !hk_ref.is_null() {
                 self.hotkey_refs.push(hk_ref);
-                self.registered_ids
-                    .insert(id, (rule.id, rule.target, rule.trigger.modifiers));
+                self.registered_ids.insert(
+                    id,
+                    (
+                        rule.id,
+                        rule.name.clone(),
+                        rule.trigger,
+                        rule.action.clone(),
+                    ),
+                );
             } else {
                 warnings.push(format!(
                     "Failed to register '{}' on macOS (OSStatus {})",
@@ -305,7 +366,7 @@ impl PlatformBackend for MacOsBackend {
         Ok(warnings)
     }
 
-    fn poll_and_dispatch(&mut self) -> Result<Vec<Uuid>> {
+    fn poll_and_dispatch(&mut self) -> Result<Vec<FiredEvent>> {
         let mut ids = Vec::new();
         if let Ok(mut queue) = pending_queue().lock() {
             while let Some(id) = queue.pop_front() {
@@ -319,48 +380,86 @@ impl PlatformBackend for MacOsBackend {
         }
 
         for id in ids {
-            if let Some(&(rule_id, target, trigger_mods)) = self.registered_ids.get(&id) {
-                self.send_combo(&target, Some(trigger_mods))?;
-                fired.push(rule_id);
+            if let Some((rule_id, name, trigger, action)) = self.registered_ids.get(&id).cloned() {
+                self.execute_action(&action, Some(trigger.modifiers))?;
+                fired.push(FiredEvent {
+                    rule_id: Some(rule_id),
+                    label: format!("{} ({} -> {})", name, trigger, action),
+                });
             }
         }
 
         Ok(fired)
     }
 
-    fn send_combo(
+    fn execute_action(
         &mut self,
-        combo: &KeyCombo,
+        action: &Action,
         _held_trigger_mods: Option<Modifiers>,
-    ) -> Result<()> {
-        match to_macos_key(combo.key) {
-            MacOsKeyTarget::VirtualKey(vk) => {
-                let flags = Self::cg_event_flags(combo.modifiers);
-                unsafe {
-                    let down = CGEventCreateKeyboardEvent(null_mut(), vk, true);
-                    if !down.is_null() {
-                        CGEventSetFlags(down, flags);
-                        CGEventPost(K_CG_HID_EVENT_TAP, down);
-                        CFRelease(down.cast::<c_void>());
-                    }
-                    let up = CGEventCreateKeyboardEvent(null_mut(), vk, false);
-                    if !up.is_null() {
-                        CGEventSetFlags(up, flags);
-                        CGEventPost(K_CG_HID_EVENT_TAP, up);
-                        CFRelease(up.cast::<c_void>());
+    ) -> Result<Option<String>> {
+        match action {
+            Action::KeyCombo { combo } => {
+                Self::send_combo_macos(combo)?;
+                Ok(None)
+            }
+            Action::TypeText { text } => {
+                Self::type_text_macos(text)?;
+                Ok(Some("Typed snippet".to_string()))
+            }
+            Action::LaunchApp { command, args } => {
+                std::process::Command::new(command).args(args).spawn()?;
+                Ok(Some(format!("Launched {}", command)))
+            }
+            Action::OpenUrl { url } => {
+                std::process::Command::new("open").arg(url).spawn()?;
+                Ok(Some("Opened URL".to_string()))
+            }
+            Action::Macro { steps } => {
+                for step in steps {
+                    match step {
+                        MacroStep::KeyCombo { combo } => Self::send_combo_macos(combo)?,
+                        MacroStep::TypeText { text } => Self::type_text_macos(text)?,
+                        MacroStep::DelayMs { ms } => {
+                            std::thread::sleep(std::time::Duration::from_millis(
+                                (*ms).min(10_000) as u64
+                            ));
+                        }
                     }
                 }
+                Ok(Some(format!("Macro ({} steps)", steps.len())))
             }
-            MacOsKeyTarget::MediaKey(_) => {
-                Self::execute_macos_media_action(combo.key)?;
-            }
+            Action::System { command } => match command {
+                SystemCommand::MicMute => {
+                    let script = "set cur to input volume of (get volume settings)\nif cur > 0 then\n  set volume input volume 0\n  return \"Mic Muted\"\nelse\n  set volume input volume 100\n  return \"Mic Unmuted\"\nend if";
+                    let out = std::process::Command::new("osascript")
+                        .arg("-e")
+                        .arg(script)
+                        .output()?;
+                    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    Ok(Some(if text.is_empty() {
+                        "Mic Toggled".to_string()
+                    } else {
+                        text
+                    }))
+                }
+                SystemCommand::LockScreen | SystemCommand::DisplayOff => {
+                    let _ = std::process::Command::new("pmset")
+                        .arg("displaysleepnow")
+                        .status();
+                    Ok(Some("Display Sleeping".to_string()))
+                }
+            },
         }
-        Ok(())
+    }
+
+    fn active_profile_name(&self) -> String {
+        self.active_profile.clone()
     }
 
     fn status_summary(&self) -> String {
         format!(
-            "macOS Backend (Carbon RegisterEventHotKey + Quartz CGEventPost — {} active shortcut(s))",
+            "macOS Backend (Carbon + Quartz — profile='{}', {} active shortcut(s))",
+            self.active_profile,
             self.registered_ids.len()
         )
     }

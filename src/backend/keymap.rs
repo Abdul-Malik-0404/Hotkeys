@@ -113,6 +113,112 @@ pub const fn to_win32_vk(key: LogicalKey) -> u16 {
     }
 }
 
+/// Maps a Windows Win32 Virtual-Key (`VK_*`) code back to a `LogicalKey`.
+#[deny(unreachable_patterns)]
+pub const fn from_win32_vk(vk: u16) -> Option<LogicalKey> {
+    Some(match vk {
+        0x08 => LogicalKey::Backspace,
+        0x09 => LogicalKey::Tab,
+        0x0D => LogicalKey::Enter,
+        0x13 => LogicalKey::Pause,
+        0x14 => LogicalKey::CapsLock,
+        0x1B => LogicalKey::Escape,
+        0x20 => LogicalKey::Space,
+        0x21 => LogicalKey::PageUp,
+        0x22 => LogicalKey::PageDown,
+        0x23 => LogicalKey::End,
+        0x24 => LogicalKey::Home,
+        0x25 => LogicalKey::ArrowLeft,
+        0x26 => LogicalKey::ArrowUp,
+        0x27 => LogicalKey::ArrowRight,
+        0x28 => LogicalKey::ArrowDown,
+        0x2C => LogicalKey::PrintScreen,
+        0x2D => LogicalKey::Insert,
+        0x2E => LogicalKey::Delete,
+        0x30 => LogicalKey::Digit0,
+        0x31 => LogicalKey::Digit1,
+        0x32 => LogicalKey::Digit2,
+        0x33 => LogicalKey::Digit3,
+        0x34 => LogicalKey::Digit4,
+        0x35 => LogicalKey::Digit5,
+        0x36 => LogicalKey::Digit6,
+        0x37 => LogicalKey::Digit7,
+        0x38 => LogicalKey::Digit8,
+        0x39 => LogicalKey::Digit9,
+        0x41 => LogicalKey::A,
+        0x42 => LogicalKey::B,
+        0x43 => LogicalKey::C,
+        0x44 => LogicalKey::D,
+        0x45 => LogicalKey::E,
+        0x46 => LogicalKey::F,
+        0x47 => LogicalKey::G,
+        0x48 => LogicalKey::H,
+        0x49 => LogicalKey::I,
+        0x4A => LogicalKey::J,
+        0x4B => LogicalKey::K,
+        0x4C => LogicalKey::L,
+        0x4D => LogicalKey::M,
+        0x4E => LogicalKey::N,
+        0x4F => LogicalKey::O,
+        0x50 => LogicalKey::P,
+        0x51 => LogicalKey::Q,
+        0x52 => LogicalKey::R,
+        0x53 => LogicalKey::S,
+        0x54 => LogicalKey::T,
+        0x55 => LogicalKey::U,
+        0x56 => LogicalKey::V,
+        0x57 => LogicalKey::W,
+        0x58 => LogicalKey::X,
+        0x59 => LogicalKey::Y,
+        0x5A => LogicalKey::Z,
+        0x5D => LogicalKey::ContextMenu,
+        0x70 => LogicalKey::F1,
+        0x71 => LogicalKey::F2,
+        0x72 => LogicalKey::F3,
+        0x73 => LogicalKey::F4,
+        0x74 => LogicalKey::F5,
+        0x75 => LogicalKey::F6,
+        0x76 => LogicalKey::F7,
+        0x77 => LogicalKey::F8,
+        0x78 => LogicalKey::F9,
+        0x79 => LogicalKey::F10,
+        0x7A => LogicalKey::F11,
+        0x7B => LogicalKey::F12,
+        0x7C => LogicalKey::F13,
+        0x7D => LogicalKey::F14,
+        0x7E => LogicalKey::F15,
+        0x7F => LogicalKey::F16,
+        0x80 => LogicalKey::F17,
+        0x81 => LogicalKey::F18,
+        0x82 => LogicalKey::F19,
+        0x83 => LogicalKey::F20,
+        0x84 => LogicalKey::F21,
+        0x85 => LogicalKey::F22,
+        0x86 => LogicalKey::F23,
+        0x87 => LogicalKey::F24,
+        0x91 => LogicalKey::ScrollLock,
+        0xAD => LogicalKey::VolumeMute,
+        0xAE => LogicalKey::VolumeDown,
+        0xAF => LogicalKey::VolumeUp,
+        0xB0 => LogicalKey::MediaNextTrack,
+        0xB1 => LogicalKey::MediaPrevTrack,
+        0xB2 => LogicalKey::MediaStop,
+        0xB3 => LogicalKey::MediaPlayPause,
+        0xBA => LogicalKey::Semicolon,
+        0xBB => LogicalKey::Equal,
+        0xBC => LogicalKey::Comma,
+        0xBD => LogicalKey::Minus,
+        0xBE => LogicalKey::Period,
+        0xBF => LogicalKey::Slash,
+        0xC0 => LogicalKey::Grave,
+        0xDB => LogicalKey::BracketLeft,
+        0xDC => LogicalKey::Backslash,
+        0xDD => LogicalKey::BracketRight,
+        0xDE => LogicalKey::Quote,
+        _ => return None,
+    })
+}
+
 /// Maps a cross-platform `LogicalKey` to macOS Carbon/Quartz `CGKeyCode` or `NX_KEYTYPE_*`.
 #[deny(unreachable_patterns)]
 pub const fn to_macos_key(key: LogicalKey) -> MacOsKeyTarget {
@@ -237,6 +343,20 @@ mod tests {
                 "Duplicate Win32 VK {:#x} for {:?}",
                 vk,
                 key
+            );
+        }
+    }
+
+    #[test]
+    fn test_win32_vk_bijective_mapping() {
+        for &key in LogicalKey::ALL {
+            let vk = to_win32_vk(key);
+            assert_eq!(
+                from_win32_vk(vk),
+                Some(key),
+                "Win32 VK roundtrip failed for {:?} ({:#x})",
+                key,
+                vk
             );
         }
     }

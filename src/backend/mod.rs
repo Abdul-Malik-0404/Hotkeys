@@ -7,29 +7,46 @@ pub mod macos;
 pub mod windows;
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::mpsc::Sender;
 
 use anyhow::Result;
 use uuid::Uuid;
 
-use crate::model::{KeyCombo, KeybindRule, Modifiers};
+use crate::config::AppConfig;
+use crate::model::{Action, KeyCombo, Modifiers};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FiredEvent {
+    pub rule_id: Option<Uuid>,
+    pub label: String,
+}
 
 pub trait PlatformBackend: Send {
-    /// Synchronizes the active keybind rules with the OS hotkey listener.
+    /// Synchronizes the full configuration (profiles, rules, layers, OSD setting) with the backend.
     /// Returns any non-fatal warnings (e.g. shortcut conflict or permission hint).
-    fn apply_rules(&mut self, rules: &[KeybindRule], global_enabled: bool) -> Result<Vec<String>>;
+    fn apply_config(&mut self, config: &AppConfig, effective_enabled: bool) -> Result<Vec<String>>;
 
-    /// Polls for any triggered hotkeys and executes their corresponding target key combos.
-    /// Returns the IDs of rules that were triggered during this poll cycle.
-    fn poll_and_dispatch(&mut self) -> Result<Vec<Uuid>>;
+    /// Polls for any triggered hotkeys/layer actions (or returns events queued by worker threads).
+    fn poll_and_dispatch(&mut self) -> Result<Vec<FiredEvent>>;
 
-    /// Directly injects a synthetic key combination into the OS.
-    fn send_combo(&mut self, combo: &KeyCombo, held_trigger_mods: Option<Modifiers>) -> Result<()>;
+    /// Directly executes an action (used for the GUI Test button or direct dispatch).
+    /// Returns an optional user-facing status/OSD message (e.g. "Mic Muted").
+    fn execute_action(
+        &mut self,
+        action: &Action,
+        held_trigger_mods: Option<Modifiers>,
+    ) -> Result<Option<String>>;
+
+    /// Returns the name of the currently active profile (e.g. "Global" or "VS Code").
+    fn active_profile_name(&self) -> String {
+        String::from("Global")
+    }
 
     /// Human-readable status string shown in the GUI footer/banner.
     fn status_summary(&self) -> String;
 
-    /// Optional wake channel notified whenever a hotkey fires asynchronously.
-    fn set_wake_sender(&mut self, _wake_tx: std::sync::mpsc::Sender<()>) {}
+    /// Optional wake channel notified whenever a hotkey fires asynchronously or profile switches.
+    fn set_wake_sender(&mut self, _wake_tx: Sender<()>) {}
 }
 
 pub fn create_default_backend() -> Box<dyn PlatformBackend> {
@@ -51,35 +68,43 @@ pub fn create_default_backend() -> Box<dyn PlatformBackend> {
 #[derive(Debug, Default)]
 pub struct MockBackend {
     pub global_enabled: bool,
-    pub active_rules: HashMap<KeyCombo, (Uuid, KeyCombo)>,
+    pub active_profile: String,
+    pub active_rules: HashMap<KeyCombo, (Uuid, String, Action)>,
     pub pending_triggers: VecDeque<KeyCombo>,
-    pub emitted_combos: Vec<KeyCombo>,
+    pub emitted_actions: Vec<Action>,
+    cached_config: Option<AppConfig>,
 }
 
 impl MockBackend {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            active_profile: String::from("Global"),
+            ..Self::default()
+        }
     }
 
     pub fn simulate_user_hotkey(&mut self, trigger: KeyCombo) {
         self.pending_triggers.push_back(trigger);
     }
-}
 
-impl PlatformBackend for MockBackend {
-    fn apply_rules(&mut self, rules: &[KeybindRule], global_enabled: bool) -> Result<Vec<String>> {
-        self.global_enabled = global_enabled;
+    pub fn simulate_foreground_app(&mut self, app_exe: Option<&str>) {
+        if let Some(cfg) = self.cached_config.clone() {
+            self.rebuild_rules(&cfg, app_exe);
+        }
+    }
+
+    fn rebuild_rules(&mut self, config: &AppConfig, foreground_app: Option<&str>) -> Vec<String> {
+        let (profile_name, resolved) = config.resolve_rules_for_app(foreground_app);
+        self.active_profile = profile_name;
         self.active_rules.clear();
         let mut warnings = Vec::new();
-
-        if !global_enabled {
-            return Ok(warnings);
+        if !self.global_enabled {
+            return warnings;
         }
-
-        for rule in rules.iter().filter(|r| r.enabled) {
+        for rule in resolved {
             if self
                 .active_rules
-                .insert(rule.trigger, (rule.id, rule.target))
+                .insert(rule.trigger, (rule.id, rule.name.clone(), rule.action))
                 .is_some()
             {
                 warnings.push(format!(
@@ -88,35 +113,51 @@ impl PlatformBackend for MockBackend {
                 ));
             }
         }
-        Ok(warnings)
+        warnings
+    }
+}
+
+impl PlatformBackend for MockBackend {
+    fn apply_config(&mut self, config: &AppConfig, effective_enabled: bool) -> Result<Vec<String>> {
+        self.global_enabled = effective_enabled;
+        self.cached_config = Some(config.clone());
+        Ok(self.rebuild_rules(config, None))
     }
 
-    fn poll_and_dispatch(&mut self) -> Result<Vec<Uuid>> {
+    fn poll_and_dispatch(&mut self) -> Result<Vec<FiredEvent>> {
         let mut fired = Vec::new();
         while let Some(trigger) = self.pending_triggers.pop_front() {
             if !self.global_enabled {
                 continue;
             }
-            if let Some(&(rule_id, target)) = self.active_rules.get(&trigger) {
-                self.send_combo(&target, Some(trigger.modifiers))?;
-                fired.push(rule_id);
+            if let Some((rule_id, name, action)) = self.active_rules.get(&trigger).cloned() {
+                self.execute_action(&action, Some(trigger.modifiers))?;
+                fired.push(FiredEvent {
+                    rule_id: Some(rule_id),
+                    label: format!("{} ({} -> {})", name, trigger, action),
+                });
             }
         }
         Ok(fired)
     }
 
-    fn send_combo(
+    fn execute_action(
         &mut self,
-        combo: &KeyCombo,
+        action: &Action,
         _held_trigger_mods: Option<Modifiers>,
-    ) -> Result<()> {
-        self.emitted_combos.push(*combo);
-        Ok(())
+    ) -> Result<Option<String>> {
+        self.emitted_actions.push(action.clone());
+        Ok(None)
+    }
+
+    fn active_profile_name(&self) -> String {
+        self.active_profile.clone()
     }
 
     fn status_summary(&self) -> String {
         format!(
-            "MockBackend ({} active rules, enabled={})",
+            "MockBackend (profile='{}', {} active rules, enabled={})",
+            self.active_profile,
             self.active_rules.len(),
             self.global_enabled
         )

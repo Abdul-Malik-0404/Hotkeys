@@ -34,6 +34,7 @@ fn spawn_or_focus_gui(
     gui_child: &mut Option<GuiChild>,
     cmd_tx: &Sender<GuiToDaemon>,
     wake_tx: &Sender<()>,
+    engine: &HotkeyEngine,
 ) {
     if let Some(existing) = gui_child.as_mut() {
         if existing.is_alive() {
@@ -83,12 +84,15 @@ fn spawn_or_focus_gui(
             .ok();
     }
 
-    *gui_child = Some(GuiChild { child, stdin });
+    let mut gc = GuiChild { child, stdin };
+    gc.send(&DaemonToGui::ActiveProfile(engine.active_profile_name()));
+    *gui_child = Some(gc);
 }
 
 fn send_sync_result(gui_child: &mut Option<GuiChild>, engine: &HotkeyEngine) {
     if let Some(child) = gui_child.as_mut() {
         if child.is_alive() {
+            child.send(&DaemonToGui::ActiveProfile(engine.active_profile_name()));
             child.send(&DaemonToGui::SyncStatus(engine.backend_status()));
             for warn in &engine.warnings {
                 child.send(&DaemonToGui::SyncWarn(warn.clone()));
@@ -250,9 +254,10 @@ pub fn run_daemon(start_minimized: bool) -> Result<()> {
     tray.attach_wake_tx(wake_tx.clone());
     single_instance::spawn_show_event_listener(&guard, show_tx, wake_tx.clone());
 
+    let mut last_profile = engine.active_profile_name();
     let mut gui_child: Option<GuiChild> = None;
     if open_on_start {
-        spawn_or_focus_gui(&mut gui_child, &cmd_tx, &wake_tx);
+        spawn_or_focus_gui(&mut gui_child, &cmd_tx, &wake_tx, &engine);
     } else {
         log::info!("Daemon started minimized in system tray");
     }
@@ -263,25 +268,38 @@ pub fn run_daemon(start_minimized: bool) -> Result<()> {
         }
         while wake_rx.try_recv().is_ok() {}
 
-        if let Ok(fired_ids) = engine.poll() {
-            for id in fired_ids {
+        let current_profile = engine.active_profile_name();
+        if current_profile != last_profile {
+            last_profile = current_profile.clone();
+            if let Some(child) = gui_child.as_mut() {
+                if child.is_alive() {
+                    child.send(&DaemonToGui::ActiveProfile(current_profile));
+                }
+            }
+        }
+
+        if let Ok(fired_events) = engine.poll() {
+            for ev in fired_events {
                 if let Some(child) = gui_child.as_mut() {
                     if child.is_alive() {
-                        child.send(&DaemonToGui::Fired(id));
+                        child.send(&DaemonToGui::Fired {
+                            rule_id: ev.rule_id,
+                            label: ev.label,
+                        });
                     }
                 }
             }
         }
 
         while show_rx.try_recv().is_ok() {
-            spawn_or_focus_gui(&mut gui_child, &cmd_tx, &wake_tx);
+            spawn_or_focus_gui(&mut gui_child, &cmd_tx, &wake_tx, &engine);
         }
 
         let mut should_quit = false;
         while let Some(tray_cmd) = tray.try_recv() {
             match tray_cmd {
                 TrayCommand::ShowWindow => {
-                    spawn_or_focus_gui(&mut gui_child, &cmd_tx, &wake_tx);
+                    spawn_or_focus_gui(&mut gui_child, &cmd_tx, &wake_tx, &engine);
                 }
                 TrayCommand::ToggleGlobalEnabled => {
                     engine.config.global_enabled = !engine.config.global_enabled;
@@ -314,12 +332,13 @@ pub fn run_daemon(start_minimized: bool) -> Result<()> {
                     }
                     engine.recording_active = !effective_enabled && engine.config.global_enabled;
                     let _ = engine.sync_backend();
+                    last_profile = engine.active_profile_name();
                     tray.set_global_enabled(engine.config.global_enabled);
                     send_sync_result(&mut gui_child, &engine);
                 }
-                GuiToDaemon::TestCombo(combo) => {
-                    let reply = match engine.test_rule_output(&combo) {
-                        Ok(()) => DaemonToGui::TestOk,
+                GuiToDaemon::TestAction(action) => {
+                    let reply = match engine.test_action(&action) {
+                        Ok(note) => DaemonToGui::TestOk(note),
                         Err(err) => DaemonToGui::TestErr(err.to_string()),
                     };
                     if let Some(child) = gui_child.as_mut() {
