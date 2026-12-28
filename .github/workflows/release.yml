@@ -5,6 +5,12 @@ on:
     tags:
       - "v[0-9]+.[0-9]+.[0-9]+*"
   workflow_dispatch:
+    inputs:
+      publish_release:
+        description: "Publish a GitHub Release for the current Cargo.toml version"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -65,22 +71,28 @@ jobs:
           $version = "${{ needs.verify-tag.outputs.version }}"
           $pkgName = "hotkeys-v$version-windows-x86_64"
           $stageDir = "dist/$pkgName"
+          $exeName = "$pkgName.exe"
+          $exePath = "dist/$exeName"
           $zipName = "$pkgName.zip"
           $zipPath = "dist/$zipName"
 
           New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
           Copy-Item "target/x86_64-pc-windows-msvc/release/hotkeys.exe" "$stageDir/hotkeys.exe"
+          Copy-Item "target/x86_64-pc-windows-msvc/release/hotkeys.exe" $exePath
           Copy-Item "README.md" "$stageDir/README.md"
 
           Compress-Archive -Path "$stageDir/*" -DestinationPath $zipPath -Force
-          $hash = (Get-FileHash $zipPath -Algorithm SHA256).Hash.ToLower()
-          [System.IO.File]::WriteAllText("$zipPath.sha256", "$hash  $zipName`n")
+          $exeHash = (Get-FileHash $exePath -Algorithm SHA256).Hash.ToLower()
+          [System.IO.File]::WriteAllText("$exePath.sha256", "$exeHash  $exeName`n")
+          $zipHash = (Get-FileHash $zipPath -Algorithm SHA256).Hash.ToLower()
+          [System.IO.File]::WriteAllText("$zipPath.sha256", "$zipHash  $zipName`n")
 
       - name: Upload Windows release artifact
         uses: actions/upload-artifact@v7
         with:
           name: release-windows
           path: |
+            dist/*.exe
             dist/*.zip
             dist/*.sha256
           retention-days: 7
@@ -178,7 +190,7 @@ jobs:
   publish-release:
     name: Attest & Publish GitHub Release
     needs: [verify-tag, package-windows, package-macos]
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v') || inputs.publish_release == true
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -203,14 +215,18 @@ jobs:
         uses: actions/attest-build-provenance@v4
         with:
           subject-path: |
+            release-assets/*.exe
             release-assets/*.zip
             release-assets/*.dmg
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v3
         with:
+          tag_name: v${{ needs.verify-tag.outputs.version }}
+          name: Hotkeys v${{ needs.verify-tag.outputs.version }}
           generate_release_notes: true
           files: |
+            release-assets/*.exe
             release-assets/*.zip
             release-assets/*.dmg
             release-assets/SHA256SUMS.txt
